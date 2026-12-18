@@ -83,6 +83,10 @@ func New(cfg *config.Config) (*App, error) {
 
 	flowProducer = debug.WrapPanicProducer(flowProducer)
 	flowProducer = metrics.WrapPromProducer(flowProducer)
+	flowProducer, err = wrapWithEnrichChain(flowProducer)
+	if err != nil {
+		return nil, err
+	}
 
 	listeners, err := listen.ParseListenAddresses(cfg.ListenAddresses)
 	if err != nil {

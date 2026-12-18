@@ -11,6 +11,7 @@ import (
 	"github.com/netsampler/goflow2/v3/decoders/netflow"
 	"github.com/netsampler/goflow2/v3/format"
 	"github.com/netsampler/goflow2/v3/metrics"
+	"github.com/netsampler/goflow2/v3/pkg/enrich"
 	"github.com/netsampler/goflow2/v3/pkg/goflow2/listen"
 	"github.com/netsampler/goflow2/v3/producer"
 	"github.com/netsampler/goflow2/v3/transport"
@@ -43,7 +44,7 @@ type Collector struct {
 
 	receivers       []*utils.UDPReceiver
 	pipes           []utils.FlowPipe
-	netflowTemplate *utils.NetFlowPipe
+	netflowTemplates []*utils.NetFlowPipe
 	templateStore   netflow.ManagedTemplateStore
 	stopCh          chan struct{}
 	wg              sync.WaitGroup
@@ -122,7 +123,7 @@ func (c *Collector) Start() error {
 		pipeCfg := &utils.PipeConfig{
 			Format:        c.formatter,
 			Transport:     c.transport,
-			Producer:      c.producer,
+			Producer:      enrich.WrapPortProducer(c.producer, listenCfg.Port),
 			TemplateStore: templateStore,
 		}
 
@@ -139,7 +140,7 @@ func (c *Collector) Start() error {
 		}
 
 		if nfP, ok := p.(*utils.NetFlowPipe); ok {
-			c.netflowTemplate = nfP
+			c.netflowTemplates = append(c.netflowTemplates, nfP)
 		}
 
 		decodeFunc := p.DecodeFlow
@@ -284,13 +285,20 @@ func (c *Collector) Stop() {
 	if c.templateStore != nil {
 		c.templateStore.Close()
 	}
+	c.netflowTemplates = nil
 	c.wg.Wait()
 }
 
 // NetFlowTemplates returns templates from the last NetFlow pipe.
 func (c *Collector) NetFlowTemplates() map[string]map[string]interface{} {
-	if c.netflowTemplate == nil {
+	if len(c.netflowTemplates) == 0 {
 		return nil
 	}
-	return c.netflowTemplate.GetTemplatesForAllSources()
+	out := make(map[string]map[string]interface{})
+	for _, nfP := range c.netflowTemplates {
+		for src, tmpls := range nfP.GetTemplatesForAllSources() {
+			out[src] = tmpls
+		}
+	}
+	return out
 }

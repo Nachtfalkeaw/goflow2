@@ -1,4 +1,3 @@
-// Command goflow2 receives NetFlow/sFlow packets and exports flow messages.
 package main
 
 import (
@@ -22,15 +21,18 @@ import (
 )
 
 var (
-	version    = ""
+	version    = "custom-conntrack-ch"
 	buildinfos = ""
-	// AppVersion is a display string for the current build.
 	AppVersion = "GoFlow2 " + version + " " + buildinfos
 
 	Version = flag.Bool("v", false, "Print version")
 )
 
 func main() {
+	flag.StringVar(&app.GlobalEnrichOptions.ConnTrackConfigPath, "conntrack.config", "", "Path to FastConnTrack YAML config")
+	flag.StringVar(&app.GlobalEnrichOptions.ClickHouseConfigPath, "clickhouse.config", "", "Path to ClickHouse writer YAML config")
+	flag.BoolVar(&app.GlobalEnrichOptions.PassDownToTransport, "enrich.passdown", false, "Also forward flows to standard goflow2 transport")
+
 	cfg := config.BindFlags(flag.CommandLine)
 	flag.Parse()
 
