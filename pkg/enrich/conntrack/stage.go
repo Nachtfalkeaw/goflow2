@@ -69,8 +69,11 @@ func NewStage(cfg *Config, asyncSink chan *enrich.FlowEnvelope) *Stage {
 	if cutoff > 0 {
 		s.startCutoffNs = uint64(cutoff)
 	}
+
 	if err := s.loadSnapshot(); err != nil {
-		slog.Warn("conntrack: failed to load state snapshot", slog.String("error", err.Error()))
+		slog.Warn("conntrack: failed to load state snapshot",
+			slog.String("error", err.Error()),
+		)
 	}
 
 	communicationRuleCount := 0
@@ -101,16 +104,17 @@ func (s *Stage) resolveCounterPolicy(in *enrich.FlowEnvelope) (CounterMode, Cumu
 	msg := in.Msg
 	var samplerAddr netip.Addr
 	hasSampler := false
-	if len(msg.SamplerAddress) > 0 {
-		if a, ok := netip.AddrFromSlice(msg.SamplerAddress); ok {
-			samplerAddr = a.Unmap()
-			hasSampler = true
-		}
+
+	if a, ok := netip.AddrFromSlice(msg.SamplerAddress); ok {
+		samplerAddr = a.Unmap()
+		hasSampler = true
 	}
+
 	flowTypeStr := msg.Type.String()
 
 	for i := range s.cfg.CounterRules {
 		r := &s.cfg.CounterRules[i]
+
 		if r.LocalPort > 0 && in.LocalPort != r.LocalPort {
 			continue
 		}
@@ -121,6 +125,7 @@ func (s *Stage) resolveCounterPolicy(in *enrich.FlowEnvelope) (CounterMode, Cumu
 			if !hasSampler {
 				continue
 			}
+
 			ipMatched := false
 			for _, p := range r.prefixes {
 				if p.Contains(samplerAddr) {
@@ -132,12 +137,14 @@ func (s *Stage) resolveCounterPolicy(in *enrich.FlowEnvelope) (CounterMode, Cumu
 				continue
 			}
 		}
+
 		nonSyn := s.cfg.CumulativeNonSynMode
 		if r.CumulativeNonSynMode != "" {
 			nonSyn = r.CumulativeNonSynMode
 		}
 		return r.CounterMode, nonSyn
 	}
+
 	return s.cfg.DefaultCounterMode, s.cfg.CumulativeNonSynMode
 }
 
@@ -147,6 +154,7 @@ func (s *Stage) matchSchedulingGroup(msg *flowpb.FlowMessage) uint16 {
 		if len(g.Selector) == 0 {
 			return uint16(i)
 		}
+
 		matched := true
 		for k, expected := range g.Selector {
 			if !matchFieldSelector(msg, k, expected) {
@@ -158,18 +166,22 @@ func (s *Stage) matchSchedulingGroup(msg *flowpb.FlowMessage) uint16 {
 			return uint16(i)
 		}
 	}
+
 	return uint16(len(s.cfg.Scheduling) - 1)
 }
 
 func matchFieldSelector(msg *flowpb.FlowMessage, key, expected string) bool {
 	expected = strings.TrimSpace(expected)
+
 	if strings.Contains(expected, ",") || strings.HasPrefix(expected, "!") {
 		hasPos, posMatched := false, false
+
 		for _, part := range strings.Split(expected, ",") {
 			p := strings.TrimSpace(part)
 			if p == "" {
 				continue
 			}
+
 			if strings.HasPrefix(p, "!") {
 				if matchFieldSelector(msg, key, strings.TrimPrefix(p, "!")) {
 					return false
@@ -181,6 +193,7 @@ func matchFieldSelector(msg *flowpb.FlowMessage, key, expected string) bool {
 				}
 			}
 		}
+
 		return !hasPos || posMatched
 	}
 
@@ -195,46 +208,27 @@ func matchFieldSelector(msg *flowpb.FlowMessage, key, expected string) bool {
 	}
 }
 
-func buildFlowLogEnvelope(
-	in *enrich.FlowEnvelope,
-	key CanonicalKey,
-	isDirAB bool,
-	deltaBytes uint64,
-	deltaPkts uint64,
-	swapMethod string,
-	communicationRuleName string,
-	communicationRuleSkipCandidates string,
-) *enrich.FlowEnvelope {
-	flCopy := in.CloneShallow()
-	flCopy.HasConnTrack = true
-	flCopy.HashID = [16]byte(key)
-	flCopy.RecordType = string(RecordFlowLog)
-	flCopy.NumFlowLogs = 1
-	if in != nil && in.Msg != nil {
-		flCopy.TCPFlagsList = []uint8{uint8(in.Msg.TcpFlags)}
+// A flowLog retains only the independent original ingest message and the
+// two agreed metadata fields. No aggregate or MMDB metadata is copied.
+func buildFlowLogEnvelope(in *enrich.FlowEnvelope, key CanonicalKey) *enrich.FlowEnvelope {
+	if in == nil || in.Msg == nil {
+		return nil
 	}
-	if flCopy.Extra == nil {
-		flCopy.Extra = make(map[string]any, 1)
+
+	return &enrich.FlowEnvelope{
+		Msg:        cloneOriginalFlowMsg(in.Msg),
+		HashID:     [16]byte(key),
+		RecordType: string(RecordFlowLog),
 	}
-	flCopy.Extra["_swapMethod"] = swapMethod
-	flCopy.Extra = addCommunicationRuleExtras(
-		flCopy.Extra,
-		communicationRuleName,
-		communicationRuleSkipCandidates,
-	)
-	if isDirAB {
-		flCopy.BytesABDelta = deltaBytes
-		flCopy.PacketsABDelta = deltaPkts
-	} else {
-		flCopy.BytesBADelta = deltaBytes
-		flCopy.PacketsBADelta = deltaPkts
-	}
-	return flCopy
 }
 
 func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.FlowEnvelope, error) {
 	procStart := time.Now()
-	defer func() { s.metrics.StageDuration.WithLabelValues("process").Observe(time.Since(procStart).Seconds()) }()
+	defer func() {
+		s.metrics.StageDuration.WithLabelValues("process").
+			Observe(time.Since(procStart).Seconds())
+	}()
+
 	if in == nil || in.Msg == nil {
 		return nil, nil
 	}
@@ -251,11 +245,9 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 	if !ok {
 		return nil, nil
 	}
-	shardIdx := hashID % uint64(len(s.shards))
-	sh := &s.shards[shardIdx]
 
-	now := time.Now()
-	nowSec := uint32(now.Unix())
+	sh := &s.shards[hashID%uint64(len(s.shards))]
+	nowSec := uint32(time.Now().Unix())
 	router := routerLabel(msg)
 	counterMode, nonSynMode := s.resolveCounterPolicy(in)
 
@@ -263,11 +255,14 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 
 	lockStart := time.Now()
 	sh.mu.Lock()
-	s.metrics.StageDuration.WithLabelValues("shard_lock").Observe(time.Since(lockStart).Seconds())
+	s.metrics.StageDuration.WithLabelValues("shard_lock").
+		Observe(time.Since(lockStart).Seconds())
+
 	state, exists := sh.longTerm[key]
 
 	if !exists {
-		if s.cfg.MaxConnectionsTracked > 0 && len(sh.longTerm) >= (s.cfg.MaxConnectionsTracked/len(s.shards)+1) {
+		if s.cfg.MaxConnectionsTracked > 0 &&
+			len(sh.longTerm) >= (s.cfg.MaxConnectionsTracked/len(s.shards)+1) {
 			sh.mu.Unlock()
 			s.metrics.InputRecords.WithLabelValues(router, "discarded_max_conn").Inc()
 			return nil, nil
@@ -277,7 +272,11 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 		grp := &s.cfg.Scheduling[groupIdx]
 
 		decision := detectInitiatorIsSrc(msg, s.cfg, s.metrics)
-		s.metrics.InitiatorDecisions.WithLabelValues(router, decision.method, decision.filename).Inc()
+		s.metrics.InitiatorDecisions.WithLabelValues(
+			router,
+			decision.method,
+			decision.filename,
+		).Inc()
 
 		var flags uint8
 		abIsForward := isForward
@@ -298,40 +297,45 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 			CommunicationRuleName:           decision.communicationRuleName,
 			CommunicationRuleSkipCandidates: decision.communicationRuleSkipCandidates,
 		}
+
 		s.groupActiveCounts[groupIdx].Add(1)
 		s.metrics.InputRecords.WithLabelValues(router, "transport_tracked").Inc()
 		s.metrics.EventsTotal.WithLabelValues(router, grp.Name, "new").Inc()
 	} else {
 		s.metrics.InputRecords.WithLabelValues(router, "transport_tracked").Inc()
-		s.metrics.EventsTotal.WithLabelValues(router, s.cfg.Scheduling[state.GroupIdx].Name, "update").Inc()
+		s.metrics.EventsTotal.WithLabelValues(
+			router,
+			s.cfg.Scheduling[state.GroupIdx].Name,
+			"update",
+		).Inc()
 	}
 
 	abIsForward := (state.Flags & flagABIsForward) != 0
-	isDirAB := (isForward == abIsForward)
+	isDirAB := isForward == abIsForward
 
-	deltaBytes, deltaPkts, accepted := s.computeDeltas(msg, &state, exists, isDirAB, counterMode, nonSynMode)
+	deltaBytes, deltaPkts, accepted := s.computeDeltas(
+		msg,
+		&state,
+		exists,
+		isDirAB,
+		counterMode,
+		nonSynMode,
+	)
+
 	if !accepted {
 		sh.longTerm[key] = state
 		sh.mu.Unlock()
 
 		if s.outFlowLog {
-			emitted = append(emitted, buildFlowLogEnvelope(
-				in,
-				key,
-				isDirAB,
-				0,
-				0,
-				swapMethodName(state.SwapMethod),
-				state.CommunicationRuleName,
-				state.CommunicationRuleSkipCandidates,
-			))
+			emitted = append(emitted, buildFlowLogEnvelope(in, key))
 			s.metrics.OutputRecords.WithLabelValues(router, string(RecordFlowLog)).Inc()
 		}
 		return emitted, nil
 	}
 
 	msgAB := cloneFlowMsg(msg)
-	needSwapToAB := (isForward && !abIsForward) || (!isForward && abIsForward)
+	needSwapToAB := isForward != abIsForward
+
 	if s.hashPlan.isBidi && needSwapToAB {
 		for i := range s.hashPlan.fieldsA {
 			swapConfiguredPair(msgAB, s.hashPlan.fieldsA[i], s.hashPlan.fieldsB[i])
@@ -359,12 +363,15 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 		}
 	} else {
 		win.LatestMsg = msgAB
-		if msg.TimeFlowStartNs > 0 && (win.MinStartNs == 0 || msg.TimeFlowStartNs < win.MinStartNs) {
+
+		if msg.TimeFlowStartNs > 0 &&
+			(win.MinStartNs == 0 || msg.TimeFlowStartNs < win.MinStartNs) {
 			win.MinStartNs = msg.TimeFlowStartNs
 		}
 		if msg.TimeFlowEndNs > win.MaxEndNs {
 			win.MaxEndNs = msg.TimeFlowEndNs
 		}
+
 		win.UnionTCPFlags |= msg.TcpFlags
 		if len(win.TCPFlagsHistory) < 64 {
 			win.TCPFlagsHistory = append(win.TCPFlagsHistory, uint8(msg.TcpFlags))
@@ -418,7 +425,14 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 	if !exists && s.outNewConn {
 		isFirst := (state.Flags & flagReported) == 0
 		state.Flags |= flagReported
-		emitted = append(emitted, buildEnvelopeFromWindow(s.hashPlan, state, win, RecordNewConnection, isFirst))
+
+		emitted = append(emitted, buildEnvelopeFromWindow(
+			s.hashPlan,
+			state,
+			win,
+			RecordNewConnection,
+			isFirst,
+		))
 		s.metrics.OutputRecords.WithLabelValues(router, string(RecordNewConnection)).Inc()
 		delete(sh.shortTerm, key)
 	}
@@ -427,16 +441,7 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 	sh.mu.Unlock()
 
 	if s.outFlowLog {
-		emitted = append(emitted, buildFlowLogEnvelope(
-			in,
-			key,
-			isDirAB,
-			deltaBytes,
-			deltaPkts,
-			swapMethodName(state.SwapMethod),
-			state.CommunicationRuleName,
-			state.CommunicationRuleSkipCandidates,
-		))
+		emitted = append(emitted, buildFlowLogEnvelope(in, key))
 		s.metrics.OutputRecords.WithLabelValues(router, string(RecordFlowLog)).Inc()
 	}
 
@@ -448,6 +453,7 @@ func (s *Stage) counterEvent(msg *flowpb.FlowMessage, isDirAB bool, mode Counter
 	if isDirAB {
 		direction = "AB"
 	}
+
 	s.metrics.CounterEvents.WithLabelValues(
 		routerLabel(msg),
 		strconv.FormatUint(uint64(msg.Proto), 10),
@@ -459,9 +465,18 @@ func (s *Stage) counterEvent(msg *flowpb.FlowMessage, isDirAB bool, mode Counter
 
 func directionCounterState(state *LongTermState, isDirAB bool) (uint8, *uint64, *uint64, *uint64, *uint64) {
 	if isDirAB {
-		return flagInitAB, &state.LastBytesAB, &state.LastPacketsAB, &state.LastStartNsAB, &state.LastEndNsAB
+		return flagInitAB,
+			&state.LastBytesAB,
+			&state.LastPacketsAB,
+			&state.LastStartNsAB,
+			&state.LastEndNsAB
 	}
-	return flagInitBA, &state.LastBytesBA, &state.LastPacketsBA, &state.LastStartNsBA, &state.LastEndNsBA
+
+	return flagInitBA,
+		&state.LastBytesBA,
+		&state.LastPacketsBA,
+		&state.LastStartNsBA,
+		&state.LastEndNsBA
 }
 
 func (s *Stage) computeDeltas(
@@ -483,6 +498,7 @@ func (s *Stage) computeDeltas(
 		s.cfg.CountNewFlowsSinceStart &&
 		msg.TimeFlowStartNs > 0 &&
 		msg.TimeFlowStartNs >= s.startCutoffNs
+
 	if countNewSinceStart {
 		nonSynMode = CumulativeNonSynModeCount
 	}
@@ -511,12 +527,14 @@ func (s *Stage) computeDeltas(
 		state.Flags |= initFlag
 		*lastBytes = msg.Bytes
 		*lastPkts = msg.Packets
+
 		if msg.TimeFlowStartNs > 0 {
 			*lastStart = msg.TimeFlowStartNs
 		}
 		if msg.TimeFlowEndNs > 0 {
 			*lastEnd = msg.TimeFlowEndNs
 		}
+
 		return deltaBytes, deltaPkts, true
 	}
 
@@ -582,6 +600,7 @@ func (s *Stage) computeDeltas(
 
 	*lastBytes = msg.Bytes
 	*lastPkts = msg.Packets
+
 	if msgStart > 0 {
 		*lastStart = msgStart
 	}
@@ -594,8 +613,10 @@ func (s *Stage) computeDeltas(
 
 func (s *Stage) sweepLoop() {
 	defer s.wg.Done()
+
 	ticker := time.NewTicker(s.cfg.SweepInterval.Duration)
 	defer ticker.Stop()
+
 	lastSave := time.Now()
 
 	for {
@@ -604,14 +625,20 @@ func (s *Stage) sweepLoop() {
 			return
 		case now := <-ticker.C:
 			records := s.sweepOnce(uint32(now.Unix()), false, false)
+
 			if s.asyncOut != nil {
 				for _, r := range records {
 					s.asyncOut <- r
 				}
 			}
-			if s.cfg.StateFile != "" && s.cfg.StateSaveInterval.Duration > 0 && time.Since(lastSave) >= s.cfg.StateSaveInterval.Duration {
+
+			if s.cfg.StateFile != "" &&
+				s.cfg.StateSaveInterval.Duration > 0 &&
+				time.Since(lastSave) >= s.cfg.StateSaveInterval.Duration {
 				if err := s.saveSnapshot(); err != nil {
-					slog.Error("conntrack: periodic snapshot failed", slog.String("error", err.Error()))
+					slog.Error("conntrack: periodic snapshot failed",
+						slog.String("error", err.Error()),
+					)
 				}
 				lastSave = time.Now()
 			}
@@ -621,7 +648,11 @@ func (s *Stage) sweepLoop() {
 
 func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot bool) []*enrich.FlowEnvelope {
 	sweepStart := time.Now()
-	defer func() { s.metrics.StageDuration.WithLabelValues("sweep").Observe(time.Since(sweepStart).Seconds()) }()
+	defer func() {
+		s.metrics.StageDuration.WithLabelValues("sweep").
+			Observe(time.Since(sweepStart).Seconds())
+	}()
+
 	var out []*enrich.FlowEnvelope
 
 	for i := range s.shards {
@@ -639,15 +670,26 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 					win = &ShortTermWindow{LatestMsg: state.LastMsg, HashID: key}
 					hasWin = true
 				}
+
 				if hasWin {
 					if s.outEndConn {
 						isFirst := (state.Flags & flagReported) == 0
-						env := buildEnvelopeFromWindow(s.hashPlan, state, win, RecordEndConnection, isFirst)
+						env := buildEnvelopeFromWindow(
+							s.hashPlan,
+							state,
+							win,
+							RecordEndConnection,
+							isFirst,
+						)
 						out = append(out, env)
-						s.metrics.OutputRecords.WithLabelValues(routerLabel(win.LatestMsg), string(RecordEndConnection)).Inc()
+						s.metrics.OutputRecords.WithLabelValues(
+							routerLabel(win.LatestMsg),
+							string(RecordEndConnection),
+						).Inc()
 					}
 					delete(sh.shortTerm, key)
 				}
+
 				delete(sh.longTerm, key)
 
 				if isTerminating {
@@ -671,13 +713,29 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 						if s.outHeartbt {
 							isFirst := (state.Flags & flagReported) == 0
 							state.Flags |= flagReported
-							env := buildEnvelopeFromWindow(s.hashPlan, state, win, RecordHeartbeat, isFirst)
+
+							env := buildEnvelopeFromWindow(
+								s.hashPlan,
+								state,
+								win,
+								RecordHeartbeat,
+								isFirst,
+							)
 							out = append(out, env)
-							s.metrics.OutputRecords.WithLabelValues(routerLabel(win.LatestMsg), string(RecordHeartbeat)).Inc()
-							s.metrics.EventsTotal.WithLabelValues(routerLabel(win.LatestMsg), grp.Name, "heartbeat").Inc()
+
+							s.metrics.OutputRecords.WithLabelValues(
+								routerLabel(win.LatestMsg),
+								string(RecordHeartbeat),
+							).Inc()
+							s.metrics.EventsTotal.WithLabelValues(
+								routerLabel(win.LatestMsg),
+								grp.Name,
+								"heartbeat",
+							).Inc()
 						}
 						delete(sh.shortTerm, key)
 					}
+
 					sh.longTerm[key] = state
 					continue
 				}
@@ -687,11 +745,27 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 						if s.outHeartbt {
 							isFirst := (state.Flags & flagReported) == 0
 							state.Flags |= flagReported
-							env := buildEnvelopeFromWindow(s.hashPlan, state, win, RecordHeartbeat, isFirst)
+
+							env := buildEnvelopeFromWindow(
+								s.hashPlan,
+								state,
+								win,
+								RecordHeartbeat,
+								isFirst,
+							)
 							out = append(out, env)
-							s.metrics.OutputRecords.WithLabelValues(routerLabel(win.LatestMsg), string(RecordHeartbeat)).Inc()
-							s.metrics.EventsTotal.WithLabelValues(routerLabel(win.LatestMsg), grp.Name, "heartbeat").Inc()
+
+							s.metrics.OutputRecords.WithLabelValues(
+								routerLabel(win.LatestMsg),
+								string(RecordHeartbeat),
+							).Inc()
+							s.metrics.EventsTotal.WithLabelValues(
+								routerLabel(win.LatestMsg),
+								grp.Name,
+								"heartbeat",
+							).Inc()
 						}
+
 						delete(sh.shortTerm, key)
 						state.NextHbSec = nowSec + uint32(grp.HeartbeatInterval.Duration.Seconds())
 					} else if grp.IdleHeartbeatInterval.Duration > 0 && state.LastMsg != nil {
@@ -700,13 +774,30 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 								LatestMsg: state.LastMsg,
 								HashID:    key,
 							}
+
 							isFirst := (state.Flags & flagReported) == 0
 							state.Flags |= flagReported
-							env := buildEnvelopeFromWindow(s.hashPlan, state, idleWin, RecordHeartbeat, isFirst)
+
+							env := buildEnvelopeFromWindow(
+								s.hashPlan,
+								state,
+								idleWin,
+								RecordHeartbeat,
+								isFirst,
+							)
 							out = append(out, env)
-							s.metrics.OutputRecords.WithLabelValues(routerLabel(idleWin.LatestMsg), string(RecordHeartbeat)).Inc()
-							s.metrics.EventsTotal.WithLabelValues(routerLabel(idleWin.LatestMsg), grp.Name, "idle_heartbeat").Inc()
+
+							s.metrics.OutputRecords.WithLabelValues(
+								routerLabel(idleWin.LatestMsg),
+								string(RecordHeartbeat),
+							).Inc()
+							s.metrics.EventsTotal.WithLabelValues(
+								routerLabel(idleWin.LatestMsg),
+								grp.Name,
+								"idle_heartbeat",
+							).Inc()
 						}
+
 						state.NextHbSec = nowSec + uint32(grp.IdleHeartbeatInterval.Duration.Seconds())
 					} else {
 						state.NextHbSec = nowSec + uint32(grp.HeartbeatInterval.Duration.Seconds())
@@ -721,24 +812,35 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 	}
 
 	var totalMem int64
+
 	for i := range s.cfg.Scheduling {
 		name := s.cfg.Scheduling[i].Name
 		act := s.groupActiveCounts[i].Load()
 		term := s.groupTerminatingCounts[i].Load()
+
 		s.metrics.Connections.WithLabelValues(name, "active").Set(float64(act))
 		s.metrics.Connections.WithLabelValues(name, "terminating").Set(float64(term))
 		totalMem += act + term
 	}
 
 	s.metrics.MemoryConnections.Set(float64(totalMem))
+
 	if len(out) > 0 {
-		slog.Debug("conntrack: sweep emitted records", slog.Int("emitted", len(out)), slog.Duration("duration", time.Since(sweepStart)))
+		slog.Debug("conntrack: sweep emitted records",
+			slog.Int("emitted", len(out)),
+			slog.Duration("duration", time.Since(sweepStart)),
+		)
 	}
+
 	return out
 }
 
 func (s *Stage) Flush(_ context.Context) ([]*enrich.FlowEnvelope, error) {
-	return s.sweepOnce(uint32(time.Now().Unix()), true, s.cfg.StateFile != ""), nil
+	return s.sweepOnce(
+		uint32(time.Now().Unix()),
+		true,
+		s.cfg.StateFile != "",
+	), nil
 }
 
 func (s *Stage) StopBackground() error {
@@ -751,8 +853,12 @@ func (s *Stage) StopBackground() error {
 
 func (s *Stage) Close() error {
 	_ = s.StopBackground()
+
 	if err := s.saveSnapshot(); err != nil {
-		slog.Error("conntrack: failed to save state snapshot", slog.String("error", err.Error()))
+		slog.Error("conntrack: failed to save state snapshot",
+			slog.String("error", err.Error()),
+		)
 	}
+
 	return nil
 }

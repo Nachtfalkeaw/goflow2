@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/zeebo/xxh3"
+	"google.golang.org/protobuf/proto"
 
 	flowpb "github.com/netsampler/goflow2/v3/pb"
 	"github.com/netsampler/goflow2/v3/pkg/enrich"
@@ -43,7 +43,6 @@ const (
 	swapMethodPortWellKnownSwap
 )
 
-// CanonicalKey ist ein 16-Byte XXH3-128 Hash -> pointer-frei, Zero-GC, 116 Bytes kleiner pro Flow!
 type CanonicalKey [16]byte
 
 func (k CanonicalKey) String() string {
@@ -160,10 +159,12 @@ func compileHashPlan(kd *KeyDefinition) *compiledHashPlan {
 	for _, fg := range kd.FieldGroups {
 		groups[fg.Name] = fg.Fields
 	}
+
 	var refs []string
 	for _, r := range kd.Hash.FieldGroupRefs {
 		refs = append(refs, groups[r]...)
 	}
+
 	plan := &compiledHashPlan{refFields: refs}
 	if kd.Hash.FieldGroupARef != "" && kd.Hash.FieldGroupBRef != "" {
 		plan.fieldsA = groups[kd.Hash.FieldGroupARef]
@@ -177,6 +178,7 @@ func appendIPBytes(dst []byte, raw []byte) []byte {
 	if len(raw) == 0 {
 		return dst
 	}
+
 	if addr, ok := netip.AddrFromSlice(raw); ok {
 		addr = addr.Unmap()
 		if addr.Is4() {
@@ -186,11 +188,13 @@ func appendIPBytes(dst []byte, raw []byte) []byte {
 		b := addr.As16()
 		return append(dst, b[:]...)
 	}
+
 	return append(dst, raw...)
 }
 
 func appendFieldBytes(dst []byte, msg *flowpb.FlowMessage, field string) ([]byte, error) {
 	hasPorts := isSupportedTransport(msg.Proto)
+
 	switch normalizeConfigKey(field) {
 	case "sampleraddress":
 		return appendIPBytes(dst, msg.SamplerAddress), nil
@@ -297,13 +301,25 @@ func (p *compiledHashPlan) buildKey(msg *flowpb.FlowMessage, metrics *Metrics) (
 	h128 := xxh3.Hash128(raw)
 	binary.BigEndian.PutUint64(key[0:8], h128.Hi)
 	binary.BigEndian.PutUint64(key[8:16], h128.Lo)
+
 	return key, isForward, h128.Lo, true
 }
 
+// Deep copy for raw flowLog records, including repeated protobuf fields,
+// byte slices and unknown protobuf fields.
+func cloneOriginalFlowMsg(src *flowpb.FlowMessage) *flowpb.FlowMessage {
+	if src == nil {
+		return nil
+	}
+	return proto.Clone(src).(*flowpb.FlowMessage)
+}
+
+// Existing aggregate-message copy strategy remains unchanged.
 func cloneFlowMsg(src *flowpb.FlowMessage) *flowpb.FlowMessage {
 	if src == nil {
 		return nil
 	}
+
 	dst := *src
 	if len(src.SamplerAddress) > 0 {
 		dst.SamplerAddress = append([]byte(nil), src.SamplerAddress...)
@@ -324,25 +340,32 @@ func cloneFlowMsg(src *flowpb.FlowMessage) *flowpb.FlowMessage {
 }
 
 func swapConfiguredPair(msg *flowpb.FlowMessage, fieldA, fieldB string) {
-	normA := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fieldA), "_", ""))
-	normB := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fieldB), "_", ""))
+	normA := normalizeConfigKey(fieldA)
+	normB := normalizeConfigKey(fieldB)
 
 	switch {
-	case (normA == "srcaddr" && normB == "dstaddr") || (normA == "dstaddr" && normB == "srcaddr"):
+	case (normA == "srcaddr" && normB == "dstaddr") ||
+		(normA == "dstaddr" && normB == "srcaddr"):
 		msg.SrcAddr, msg.DstAddr = msg.DstAddr, msg.SrcAddr
-	case (normA == "srcport" && normB == "dstport") || (normA == "dstport" && normB == "srcport"):
+	case (normA == "srcport" && normB == "dstport") ||
+		(normA == "dstport" && normB == "srcport"):
 		msg.SrcPort, msg.DstPort = msg.DstPort, msg.SrcPort
-	case (normA == "inif" && normB == "outif") || (normA == "outif" && normB == "inif"):
+	case (normA == "inif" && normB == "outif") ||
+		(normA == "outif" && normB == "inif"):
 		msg.InIf, msg.OutIf = msg.OutIf, msg.InIf
-	case (normA == "srcmac" && normB == "dstmac") || (normA == "dstmac" && normB == "srcmac"):
+	case (normA == "srcmac" && normB == "dstmac") ||
+		(normA == "dstmac" && normB == "srcmac"):
 		msg.SrcMac, msg.DstMac = msg.DstMac, msg.SrcMac
-	case (normA == "srcas" && normB == "dstas") || (normA == "dstas" && normB == "srcas"):
-		msg.SrcAs, msg.DstAs = msg.DstAs, msg.SrcAs
-	case (normA == "srcnet" && normB == "dstnet") || (normA == "dstnet" && normB == "srcnet"):
+	case (normA == "srcnet" && normB == "dstnet") ||
+		(normA == "dstnet" && normB == "srcnet"):
 		msg.SrcNet, msg.DstNet = msg.DstNet, msg.SrcNet
-	case (normA == "srcvlan" && normB == "dstvlan") || (normA == "dstvlan" && normB == "srcvlan"):
+	case (normA == "srcvlan" && normB == "dstvlan") ||
+		(normA == "dstvlan" && normB == "srcvlan"):
 		msg.SrcVlan, msg.DstVlan = msg.DstVlan, msg.SrcVlan
 	}
+
+	// ASN is not swapped. With MMDB enrichment enabled, the output stage
+	// replaces it using the oriented endpoint addresses.
 }
 
 func routerLabel(msg *flowpb.FlowMessage) string {
@@ -359,7 +382,8 @@ func detectInitiatorIsSrc(msg *flowpb.FlowMessage, cfg *Config, metrics *Metrics
 	start := time.Now()
 	defer func() {
 		if metrics != nil {
-			metrics.StageDuration.WithLabelValues("lookup").Observe(time.Since(start).Seconds())
+			metrics.StageDuration.WithLabelValues("lookup").
+				Observe(time.Since(start).Seconds())
 		}
 	}()
 
@@ -376,7 +400,6 @@ func detectInitiatorIsSrc(msg *flowpb.FlowMessage, cfg *Config, metrics *Metrics
 	if msg.Proto == syscall.IPPROTO_TCP {
 		switch msg.TcpFlags {
 		case tcpFlagSYN:
-			decision.initiatorIsSrc = true
 			decision.method = "syn"
 			return decision
 		case tcpFlagSYN | tcpFlagACK:
@@ -401,7 +424,6 @@ func detectInitiatorIsSrc(msg *flowpb.FlowMessage, cfg *Config, metrics *Metrics
 			decision.communicationRuleName = lookup.ruleName
 			return decision
 		}
-
 		if lookup.ambiguous {
 			decision.communicationRuleName = lookup.ruleName
 			decision.communicationRuleSkipCandidates = lookup.skipCandidates
@@ -411,16 +433,14 @@ func detectInitiatorIsSrc(msg *flowpb.FlowMessage, cfg *Config, metrics *Metrics
 	if cfg.UseIanaPorts {
 		srcIANA := isIANAServerPort(msg.Proto, msg.SrcPort)
 		dstIANA := isIANAServerPort(msg.Proto, msg.DstPort)
+
 		if dstIANA && !srcIANA {
-			decision.initiatorIsSrc = true
 			decision.method = "iana_port"
-			decision.filename = "none"
 			return decision
 		}
 		if srcIANA && !dstIANA {
 			decision.initiatorIsSrc = false
 			decision.method = "iana_port_swap"
-			decision.filename = "none"
 			return decision
 		}
 	}
@@ -429,23 +449,17 @@ func detectInitiatorIsSrc(msg *flowpb.FlowMessage, cfg *Config, metrics *Metrics
 		srcP, dstP := msg.SrcPort, msg.DstPort
 		if dstP > 0 && srcP > 0 && srcP != dstP {
 			if dstP < 1024 && srcP >= 1024 {
-				decision.initiatorIsSrc = true
 				decision.method = "port_well_known"
-				decision.filename = "none"
 				return decision
 			}
 			if srcP < 1024 && dstP >= 1024 {
 				decision.initiatorIsSrc = false
 				decision.method = "port_well_known_swap"
-				decision.filename = "none"
 				return decision
 			}
 		}
 	}
 
-	decision.initiatorIsSrc = true
-	decision.method = "first_seen"
-	decision.filename = "none"
 	return decision
 }
 
@@ -459,19 +473,15 @@ func addCommunicationRuleExtras(extra map[string]any, ruleName, skipCandidates s
 	if ruleName == "" && skipCandidates == "" {
 		return extra
 	}
-
 	if extra == nil {
 		extra = make(map[string]any, 2)
 	}
-
 	if ruleName != "" {
 		extra["_communicationRuleName"] = ruleName
 	}
-
 	if skipCandidates != "" {
 		extra["_communicationRuleSkipCandidates"] = skipCandidates
 	}
-
 	return extra
 }
 
@@ -485,6 +495,7 @@ func buildEnvelopeFromWindow(
 	msgCopy := *win.LatestMsg
 	msgCopy.Bytes = 0
 	msgCopy.Packets = 0
+
 	if win.MinStartNs > 0 {
 		msgCopy.TimeFlowStartNs = win.MinStartNs
 	}
@@ -502,8 +513,6 @@ func buildEnvelopeFromWindow(
 	if len(win.LatestMsg.BgpNextHop) > 0 {
 		msgCopy.BgpNextHop = append([]byte(nil), win.LatestMsg.BgpNextHop...)
 	}
-	srcAB, _ := netip.AddrFromSlice(msgCopy.SrcAddr)
-	dstAB, _ := netip.AddrFromSlice(msgCopy.DstAddr)
 
 	extra := map[string]any{
 		"_swapMethod": swapMethodName(state.SwapMethod),
@@ -520,10 +529,6 @@ func buildEnvelopeFromWindow(
 		HashID:       [16]byte(win.HashID),
 		RecordType:   string(recType),
 		IsFirst:      isFirst,
-		SrcAddrAB:    srcAB.Unmap(),
-		DstAddrAB:    dstAB.Unmap(),
-		SrcPortAB:    uint16(msgCopy.SrcPort),
-		DstPortAB:    uint16(msgCopy.DstPort),
 
 		BytesABDelta:   win.BytesABDelta,
 		BytesBADelta:   win.BytesBADelta,

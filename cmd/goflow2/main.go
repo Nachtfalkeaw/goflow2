@@ -29,9 +29,30 @@ var (
 )
 
 func main() {
-	flag.StringVar(&app.GlobalEnrichOptions.ConnTrackConfigPath, "conntrack.config", "", "Path to FastConnTrack YAML config")
-	flag.StringVar(&app.GlobalEnrichOptions.ClickHouseConfigPath, "clickhouse.config", "", "Path to ClickHouse writer YAML config")
-	flag.BoolVar(&app.GlobalEnrichOptions.PassDownToTransport, "enrich.passdown", false, "Also forward flows to standard goflow2 transport")
+	flag.StringVar(
+		&app.GlobalEnrichOptions.ConnTrackConfigPath,
+		"conntrack.config",
+		"",
+		"Path to FastConnTrack YAML config",
+	)
+	flag.StringVar(
+		&app.GlobalEnrichOptions.MMDBConfigPath,
+		"mmdb.config",
+		"",
+		"Path to MMDB enrichment YAML config",
+	)
+	flag.StringVar(
+		&app.GlobalEnrichOptions.ClickHouseConfigPath,
+		"clickhouse.config",
+		"",
+		"Path to ClickHouse writer YAML config",
+	)
+	flag.BoolVar(
+		&app.GlobalEnrichOptions.PassDownToTransport,
+		"enrich.passdown",
+		false,
+		"Also forward flows to standard goflow2 transport",
+	)
 
 	cfg := config.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -46,7 +67,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
 	defer stop()
 
 	if err := application.Run(ctx); err != nil {

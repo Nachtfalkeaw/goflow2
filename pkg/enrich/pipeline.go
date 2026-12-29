@@ -2,12 +2,13 @@ package enrich
 
 import (
 	"context"
-	"net/netip"
 
 	flowpb "github.com/netsampler/goflow2/v3/pb"
 )
 
-// FlowEnvelope ums alle goflow2 Felder und ergaenzt ConnTrack + Enricher-Felder.
+// FlowEnvelope contains the original GoFlow2 message and enrichment metadata.
+// Aggregate endpoint orientation is represented directly by Msg.SrcAddr,
+// Msg.DstAddr, Msg.SrcPort and Msg.DstPort.
 type FlowEnvelope struct {
 	Msg       *flowpb.FlowMessage
 	LocalPort uint16
@@ -17,11 +18,6 @@ type FlowEnvelope struct {
 	RecordType   string
 	IsFirst      bool
 
-	SrcAddrAB netip.Addr
-	DstAddrAB netip.Addr
-	SrcPortAB uint16
-	DstPortAB uint16
-
 	BytesABDelta   uint64
 	BytesBADelta   uint64
 	PacketsABDelta uint64
@@ -29,10 +25,20 @@ type FlowEnvelope struct {
 	NumFlowLogs    uint32
 	TCPFlagsList   []uint8
 
+	// MMDB results belong to output envelopes, not to Conntrack state.
+	SrcMMDB *MMDBEndpoint
+	DstMMDB *MMDBEndpoint
+
 	Extra map[string]any
 }
 
+// CloneShallow copies the envelope and message structure.
+// Message slices and MMDB results remain shared.
 func (e *FlowEnvelope) CloneShallow() *FlowEnvelope {
+	if e == nil {
+		return nil
+	}
+
 	cpEnv := *e
 	if e.Msg != nil {
 		cpMsg := *e.Msg
