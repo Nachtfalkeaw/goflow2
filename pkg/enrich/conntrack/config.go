@@ -151,8 +151,9 @@ type SchedulingGroup struct {
 	Selector              map[string]string `yaml:"selector"`
 	EndConnectionTimeout  Duration          `yaml:"endConnectionTimeout"`
 	TerminatingTimeout    Duration          `yaml:"terminatingTimeout"`
-	HeartbeatInterval     Duration          `yaml:"heartbeatInterval"`
-	IdleHeartbeatInterval Duration          `yaml:"idleHeartbeatInterval"`
+	HeartbeatInterval             Duration          `yaml:"heartbeatInterval"`
+	IdleHeartbeatInterval         Duration          `yaml:"idleHeartbeatInterval"`
+	RefreshIdleHeartbeatTimestamp bool              `yaml:"refreshIdleHeartbeatTimestamp"`
 }
 
 type TCPFlagsConfig struct {
@@ -189,6 +190,7 @@ type CounterRule struct {
 	LocalPort            uint16               `yaml:"localPort"`
 	CounterMode          CounterMode          `yaml:"counterMode"`
 	CumulativeNonSynMode CumulativeNonSynMode `yaml:"cumulativeNonSynMode"`
+	ApplySamplingRate    *bool                `yaml:"applySamplingRate"`
 
 	prefixes []netip.Prefix
 }
@@ -200,6 +202,7 @@ type Config struct {
 	BypassConntrackUnsupportedProtocols bool                 `yaml:"bypassConntrackUnsupportedProtocols"`
 	DefaultCounterMode                  CounterMode          `yaml:"defaultCounterMode"`
 	CumulativeNonSynMode                CumulativeNonSynMode `yaml:"cumulativeNonSynMode"`
+	ApplySamplingRate                   bool                 `yaml:"applySamplingRate"`
 	CountNewFlowsSinceStart             bool                 `yaml:"countNewFlowsSinceStart"`
 	StartTimeOffset                     Duration             `yaml:"startTimeOffset"`
 	StateFile                           string               `yaml:"stateFile"`
@@ -659,6 +662,14 @@ func (c *Config) Validate() error {
 
 		if r.Name == "" {
 			r.Name = fmt.Sprintf("rule_%d", i)
+		}
+
+		applySampling := c.ApplySamplingRate
+		if r.ApplySamplingRate != nil {
+			applySampling = *r.ApplySamplingRate
+		}
+		if applySampling && r.CounterMode != CounterModeDelta {
+			return fmt.Errorf("counterRules[%d] (%s): applySamplingRate is only allowed when counterMode is delta", i, r.Name)
 		}
 
 		if r.CounterMode != CounterModeCumulative &&

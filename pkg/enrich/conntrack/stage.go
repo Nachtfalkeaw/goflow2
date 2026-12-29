@@ -100,7 +100,7 @@ func (s *Stage) Name() string {
 	return "fast_conntrack"
 }
 
-func (s *Stage) resolveCounterPolicy(in *enrich.FlowEnvelope) (CounterMode, CumulativeNonSynMode) {
+func (s *Stage) resolveCounterPolicy(in *enrich.FlowEnvelope) (CounterMode, CumulativeNonSynMode, bool) {
 	msg := in.Msg
 	var samplerAddr netip.Addr
 	hasSampler := false
@@ -142,10 +142,14 @@ func (s *Stage) resolveCounterPolicy(in *enrich.FlowEnvelope) (CounterMode, Cumu
 		if r.CumulativeNonSynMode != "" {
 			nonSyn = r.CumulativeNonSynMode
 		}
-		return r.CounterMode, nonSyn
+		applySampling := s.cfg.ApplySamplingRate
+		if r.ApplySamplingRate != nil {
+			applySampling = *r.ApplySamplingRate
+		}
+		return r.CounterMode, nonSyn, applySampling
 	}
 
-	return s.cfg.DefaultCounterMode, s.cfg.CumulativeNonSynMode
+	return s.cfg.DefaultCounterMode, s.cfg.CumulativeNonSynMode, s.cfg.ApplySamplingRate
 }
 
 func (s *Stage) matchSchedulingGroup(msg *flowpb.FlowMessage) uint16 {
@@ -249,7 +253,7 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 	sh := &s.shards[hashID%uint64(len(s.shards))]
 	nowSec := uint32(time.Now().Unix())
 	router := routerLabel(msg)
-	counterMode, nonSynMode := s.resolveCounterPolicy(in)
+	counterMode, nonSynMode, applySampling := s.resolveCounterPolicy(in)
 
 	var emitted []*enrich.FlowEnvelope
 
@@ -320,6 +324,7 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 		isDirAB,
 		counterMode,
 		nonSynMode,
+		applySampling,
 	)
 
 	if !accepted {
@@ -334,6 +339,9 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 	}
 
 	msgAB := cloneFlowMsg(msg)
+	if applySampling && counterMode == CounterModeDelta && msgAB.SamplingRate > 1 {
+		msgAB.SamplingRate = 1
+	}
 	needSwapToAB := isForward != abIsForward
 
 	if s.hashPlan.isBidi && needSwapToAB {
@@ -357,7 +365,7 @@ func (s *Stage) Process(_ context.Context, in *enrich.FlowEnvelope) ([]*enrich.F
 		grp := &s.cfg.Scheduling[state.GroupIdx]
 		if (state.Flags&flagTerminating) == 0 && grp.HeartbeatInterval.Duration > 0 {
 			activeNext := nowSec + uint32(grp.HeartbeatInterval.Duration.Seconds())
-			if state.NextHbSec == 0 || state.NextHbSec > activeNext {
+			if (state.Flags&flagReported) != 0 || state.NextHbSec == 0 || state.NextHbSec > activeNext {
 				state.NextHbSec = activeNext
 			}
 		}
@@ -486,9 +494,15 @@ func (s *Stage) computeDeltas(
 	isDirAB bool,
 	mode CounterMode,
 	nonSynMode CumulativeNonSynMode,
+	applySampling bool,
 ) (uint64, uint64, bool) {
 	if mode == CounterModeDelta {
-		return msg.Bytes, msg.Packets, true
+		b, p := msg.Bytes, msg.Packets
+		if applySampling && msg.SamplingRate > 1 {
+			b *= msg.SamplingRate
+			p *= msg.SamplingRate
+		}
+		return b, p, true
 	}
 
 	initFlag, lastBytes, lastPkts, lastStart, lastEnd := directionCounterState(state, isDirAB)
@@ -667,7 +681,13 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 			if isExpired {
 				win, hasWin := sh.shortTerm[key]
 				if !hasWin && state.LastMsg != nil {
-					win = &ShortTermWindow{LatestMsg: state.LastMsg, HashID: key}
+					lastMsg := state.LastMsg
+					if grp.RefreshIdleHeartbeatTimestamp {
+						lastMsg = cloneFlowMsg(lastMsg)
+						lastMsg.TimeReceivedNs = uint64(time.Now().UnixNano())
+						state.LastMsg = lastMsg
+					}
+					win = &ShortTermWindow{LatestMsg: lastMsg, HashID: key}
 					hasWin = true
 				}
 
@@ -770,8 +790,14 @@ func (s *Stage) sweepOnce(nowSec uint32, forceAll bool, keepStateForSnapshot boo
 						state.NextHbSec = nowSec + uint32(grp.HeartbeatInterval.Duration.Seconds())
 					} else if grp.IdleHeartbeatInterval.Duration > 0 && state.LastMsg != nil {
 						if s.outHeartbt {
+							lastMsg := state.LastMsg
+							if grp.RefreshIdleHeartbeatTimestamp {
+								lastMsg = cloneFlowMsg(lastMsg)
+								lastMsg.TimeReceivedNs = uint64(time.Now().UnixNano())
+								state.LastMsg = lastMsg
+							}
 							idleWin := &ShortTermWindow{
-								LatestMsg: state.LastMsg,
+								LatestMsg: lastMsg,
 								HashID:    key,
 							}
 
